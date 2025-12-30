@@ -7,7 +7,6 @@
 
 		<!-- NuGet Metadata -->
 		<PackageId>Cymulate.Http.Package.DefensiveToolkit</PackageId>
-		<Version>1.0.5</Version>
 		<Authors>Uri Briskin</Authors>
 		<Description>Modular, observable defensive policies (retry, timeout, circuit breaker, rate limiting) for robust HTTP workflows and beyond.</Description>
 		<PackageTags>defensiveToolkit resilience Polly observability retry timeout circuit-breaker rate-limiter</PackageTags>
@@ -24,6 +23,10 @@
 		<PackageReference Include="Polly.Caching.Memory" Version="3.0.2" />
 		<PackageReference Include="Polly.Extensions.Http" Version="3.0.0" />
 		<PackageReference Include="Polly.RateLimiting" Version="8.6.2" />
+	</ItemGroup>
+
+	<ItemGroup>
+	  <PackageReference Update="Microsoft.CodeAnalysis.NetAnalyzers" Version="9.0.0" />
 	</ItemGroup>
 
 </Project>
