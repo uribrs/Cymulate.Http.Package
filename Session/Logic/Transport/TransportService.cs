@@ -1,7 +1,9 @@
 ﻿using Authentication.Contracts.Interfaces;
 using DefensiveToolkit.Contracts.Interfaces;
+using DefensiveToolkit.Contracts.Exceptions;
 using DefensiveToolkit.Core;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Session.Contracts.Interfaces;
 using Session.Contracts.Models.Transport;
 using Session.Telemetry;
@@ -11,7 +13,7 @@ namespace Session.Logic.Transport;
 public class ExecuteTransportService
 {
     private readonly IHttpSession _session;
-    private readonly ILogger? _logger;
+    private readonly ILogger _logger;
     private readonly HttpClient _client;
     private readonly string _authType;
 
@@ -24,18 +26,20 @@ public class ExecuteTransportService
         IAuthenticationProvider auth,
         IDefensivePolicyRunner policies,
         HttpClient client,
-        ILogger logger)
+        ILogger? logger)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _authType = authType ?? throw new ArgumentNullException(nameof(authType));
         Auth = auth ?? throw new ArgumentNullException(nameof(auth));
         Policies = policies ?? throw new ArgumentNullException(nameof(policies));
         _client = client ?? throw new ArgumentNullException(nameof(client));
-        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _logger = logger ?? NullLogger.Instance;
     }
 
     public async Task<HttpResponseMessage> ExecuteRequestAsync(HttpRequestMessage request, CancellationToken ct = default)
     {
+        // NOTE: the request instance is not sent, but its Content may be consumed via a shared content instance.
+        // Do not reuse the caller's HttpRequestMessage after calling ExecuteRequestAsync.
         using var activity = SessionDiagnostics.StartSessionActivity(SessionTelemetryConstants.Operations.ExecuteRequest);
 
         try
@@ -45,37 +49,133 @@ public class ExecuteTransportService
             SessionDiagnostics.SetTag(activity, SessionTelemetryConstants.Tags.SessionId, _session.SessionId.ToString());
             SessionDiagnostics.SetTag(activity, SessionTelemetryConstants.Tags.AuthType, _authType);
 
-            _logger?.LogInformation("[HttpSession:{SessionId}] Authenticating request to {Uri}", _session.SessionId, request.RequestUri);
-            await Auth.AuthenticateRequestAsync(request, ct);
+            _logger.LogInformation("[HttpSession:{SessionId}] Executing HTTP request to {Uri}", _session.SessionId, request.RequestUri);
 
-            _logger?.LogInformation("[HttpSession:{SessionId}] Executing HTTP request to {Uri}", _session.SessionId, request.RequestUri);
-
-            HttpResponseMessage response;
             using (RequestContextScope.With(request))
             {
-                response = await Policies.ExecuteAsync(
-                    token => _client.SendAsync(request, token),
-                    ct
-                );
+                var attempt = 0;
+                var replayPolicy = GetReplayPolicy(request);
+
+                var response = await Policies.ExecuteAsync(
+                    async token =>
+                    {
+                        attempt++;
+                        return await SendAttemptAsync(request, attempt, replayPolicy, token);
+                    },
+                    ct);
+
+                SessionDiagnostics.SetTag(activity, SessionTelemetryConstants.Tags.ResponseStatusCode, ((int)response.StatusCode).ToString());
+                SessionDiagnostics.RecordOutcome(activity, SessionTelemetryConstants.Outcomes.Success);
+                _logger.LogInformation("[HttpSession:{SessionId}] Received {StatusCode} from {Uri}", _session.SessionId, response.StatusCode, request.RequestUri);
+
+                return response;
             }
 
-            SessionDiagnostics.SetTag(activity, SessionTelemetryConstants.Tags.ResponseStatusCode, ((int)response.StatusCode).ToString());
-            SessionDiagnostics.RecordOutcome(activity, SessionTelemetryConstants.Outcomes.Success);
-            _logger?.LogInformation("[HttpSession:{SessionId}] Received {StatusCode} from {Uri}", _session.SessionId, response.StatusCode, request.RequestUri);
-
-            return response;
         }
         catch (Exception ex)
         {
             SessionDiagnostics.RecordFailure(activity, ex);
             SessionDiagnostics.RecordOutcome(activity, SessionTelemetryConstants.Outcomes.Failure);
-            _logger?.LogError(ex, "[HttpSession:{SessionId}] Request execution failed", _session.SessionId);
+            _logger.LogError(ex, "[HttpSession:{SessionId}] Request execution failed", _session.SessionId);
             throw;
+        }
+    }
+
+    private sealed record ReplayPolicy(bool AllowRetry);
+
+    private static ReplayPolicy GetReplayPolicy(HttpRequestMessage request)
+    {
+        // Default (explicit, non-buffering):
+        // - No content: retry allowed.
+        // - ByteArrayContent/StringContent/FormUrlEncodedContent: retry allowed by reusing the same content instance.
+        // - Everything else: retry blocked.
+        return request.Content is null
+            ? new ReplayPolicy(AllowRetry: true)
+            : new ReplayPolicy(AllowRetry: IsReplayableContent(request.Content));
+    }
+
+    private static bool IsReplayableContent(HttpContent content)
+    {
+        // Explicit allowlist: only treat common fully-buffered content types as replayable.
+        // Avoid MultipartFormDataContent by default since it can wrap streams.
+        return content is ByteArrayContent
+            || content is StringContent
+            || content is FormUrlEncodedContent;
+    }
+
+    private async Task<HttpResponseMessage> SendAttemptAsync(
+        HttpRequestMessage originalRequest,
+        int attempt,
+        ReplayPolicy replayPolicy,
+        CancellationToken token)
+    {
+        var isRetryAttempt = attempt > 1;
+
+        // Invariant: transport never sends the caller's HttpRequestMessage instance.
+        // Note: if we share the HttpContent instance (replayable content case), the content is still consumed by the send
+        // and the caller must treat the original request as "consumed" after calling ExecuteRequestAsync.
+        var requestToSend = CloneRequestForRetry(originalRequest);
+
+        if (originalRequest.Content is not null)
+        {
+            // No silent buffering: only share the content instance when we know it is replayable.
+            // Otherwise, allow a single attempt (attempt #1) with shared content, but block retries.
+            requestToSend.Content = originalRequest.Content;
+
+            if (isRetryAttempt && !replayPolicy.AllowRetry)
+            {
+                throw new NonRetryableRequestException(
+                    "Retry is blocked for requests with non-replayable content. " +
+                    "Allowed: no content, or replayable content (ByteArrayContent/StringContent/FormUrlEncodedContent).");
+            }
+        }
+
+        try
+        {
+            _logger.LogInformation(
+                "[HttpSession:{SessionId}] Authenticating attempt {Attempt} to {Uri}",
+                _session.SessionId,
+                attempt,
+                requestToSend.RequestUri);
+
+            await Auth.AuthenticateRequestAsync(requestToSend, token);
+
+            return await _client.SendAsync(requestToSend, token);
         }
         finally
         {
-            activity?.Dispose();
+            // Avoid disposing shared content when we reused it for retries/attempt #1.
+            if (ReferenceEquals(requestToSend.Content, originalRequest.Content))
+            {
+                requestToSend.Content = null;
+            }
+
+            requestToSend.Dispose();
         }
+    }
+
+    private static HttpRequestMessage CloneRequestForRetry(HttpRequestMessage original)
+    {
+        ArgumentNullException.ThrowIfNull(original);
+
+        var clone = new HttpRequestMessage(original.Method, original.RequestUri)
+        {
+            Version = original.Version,
+            VersionPolicy = original.VersionPolicy
+        };
+
+        foreach (var header in original.Headers)
+        {
+            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        // Clone request options so request-scoped controls (e.g., custom rate limiter) continue to work.
+        foreach (var opt in original.Options)
+        {
+            clone.Options.Set(new HttpRequestOptionsKey<object?>(opt.Key), opt.Value);
+        }
+
+        return clone;
     }
 
     public async Task<HttpResponseMessage> StreamRequestAsync(

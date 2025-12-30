@@ -1,5 +1,6 @@
 using Polly;
 using System.Diagnostics;
+using DefensiveToolkit.Contracts.Exceptions;
 using DefensiveToolkit.Contracts.Options;
 using DefensiveToolkit.Telemetry;
 using Microsoft.Extensions.Logging;
@@ -29,7 +30,8 @@ public class RetryPolicy : IResiliencePolicy
         var retryAttempts = 0;
 
         var policy = Policy
-            .Handle<Exception>(ex => _options.ShouldRetry?.Invoke(ex, null) ?? false)
+            // Never retry explicitly non-retryable failures, even if ShouldRetry is overly broad.
+            .Handle<Exception>(ex => ex is not NonRetryableRequestException && (_options.ShouldRetry?.Invoke(ex, null) ?? false))
             .OrResult<T>(result => _options.ShouldRetry?.Invoke(null, result) ?? false)
             .WaitAndRetryAsync(
                 retryCount: Math.Max(0, _options.MaxAttempts - 1),
@@ -38,6 +40,14 @@ public class RetryPolicy : IResiliencePolicy
                 {
                     retryAttempts = retryCount;
                     var error = outcome.Exception?.Message ?? outcome.Result?.ToString() ?? "unknown";
+
+                    // If we are retrying based on a result (e.g., HttpResponseMessage),
+                    // dispose it before the next attempt to avoid socket/connection pressure.
+                    // (This is safe because the retry predicate chose to retry, so the result is not intended for the caller.)
+                    if (outcome.Result is IDisposable disposableResult)
+                    {
+                        disposableResult.Dispose();
+                    }
 
                     var activity = Activity.Current;
                     DefensiveDiagnostics.SetTag(activity, DefensiveTelemetryConstants.Tags.RetryCount, retryCount);

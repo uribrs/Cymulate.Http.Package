@@ -1,5 +1,6 @@
 ﻿using Authentication.Logic.Services;
 using DefensiveToolkit.Contracts.Enums;
+using DefensiveToolkit.Contracts.Interfaces;
 using DefensiveToolkit.Core;
 using DefensiveToolkit.MachineProfileAdapter;
 using DefensiveToolkit.Policies;
@@ -64,7 +65,24 @@ public static class SessionBuilder
         var sessionLogger = loggerFactory.CreateLogger<HttpSession>();
         cancellationToken.ThrowIfCancellationRequested();
 
-        return new HttpSession(profile, client, authProvider, runner, sessionLogger, cancellationToken);
+        // Ensure policy resources created here get disposed when the session is disposed.
+        // (No ownership is assumed for per-request override limiters; those are supplied by the caller.)
+        var asyncDisposables = new List<IAsyncDisposable>();
+        if (globalRateLimiter is IAsyncDisposable asyncLimiter)
+            asyncDisposables.Add(asyncLimiter);
+
+        IDefensivePolicyRunner disposableRunner = asyncDisposables.Count == 0
+            ? runner
+            : new DisposablePolicyRunner(
+                runner,
+                asyncDisposables,
+                onDisposeException: ex =>
+                {
+                    // Best-effort: surface disposal issues for debugging without throwing.
+                    sessionLogger.LogDebug(ex, "[DisposablePolicyRunner] Ignored dispose failure");
+                });
+
+        return new HttpSession(profile, client, authProvider, disposableRunner, sessionLogger, cancellationToken);
     }
 
     private static void ApplyAdaptiveRateLimiterFallback(HttpClientProfile profile, ILoggerFactory loggerFactory)

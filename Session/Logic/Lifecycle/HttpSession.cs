@@ -15,7 +15,7 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
     public SessionId SessionId { get; }
     public DateTimeOffset CreatedAt { get; }
     public DateTimeOffset LastUsed { get; private set; }
-    public bool IsDisposed { get; private set; }
+    public bool IsDisposed => Volatile.Read(ref _disposed) == 1;
 
     public bool AutoRefreshEnabled => _refreshLoop is not null;
 
@@ -29,6 +29,7 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
     private readonly CancellationTokenSource? _refreshCts;
     private readonly Task? _refreshLoop;
     private int _refreshAttempts = 0;
+    private int _disposed = 0;
 
     private readonly ExecuteTransportService _transportService;
 
@@ -119,6 +120,8 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
 
     private Task StartRefreshLoop(IRefreshableAuthenticator refreshable, CancellationToken token)
     {
+        // Do not pass the token to Task.Run itself to avoid a canceled Task being produced
+        // (which could surface as an OperationCanceledException on await during disposal).
         return Task.Run(async () =>
         {
             while (!token.IsCancellationRequested)
@@ -178,7 +181,7 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
                     activity?.Dispose();
                 }
             }
-        }, token);
+        });
     }
 
     public async ValueTask DisposeAsync()
@@ -187,7 +190,8 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
 
         try
         {
-            if (IsDisposed)
+            // Concurrency/idempotency: ensure disposal logic runs once.
+            if (Interlocked.Exchange(ref _disposed, 1) == 1)
             {
                 SessionDiagnostics.RecordOutcome(activity, SessionTelemetryConstants.Outcomes.Disposed);
                 return;
@@ -205,7 +209,8 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
 
             _refreshCts?.Dispose();
 
-            IsDisposed = true;
+            // Dispose owned resources (NEVER disposes injected HttpClient or logger).
+            await DisposeOwnedResourcesAsync();
 
             SessionMetrics.RecordSessionDisposed((DateTimeOffset.UtcNow - CreatedAt).TotalSeconds, _authType, _refreshAttempts);
 
@@ -224,6 +229,51 @@ public sealed class HttpSession : IHttpSession, IAsyncDisposable
         finally
         {
             activity?.Dispose();
+        }
+    }
+
+    private async ValueTask DisposeOwnedResourcesAsync()
+    {
+        List<Exception>? errors = null;
+
+        // Dispose defensive policies (may include async-disposable resources like rate limiters).
+        try
+        {
+            switch (Policies)
+            {
+                case IAsyncDisposable asyncDisposable:
+                    await asyncDisposable.DisposeAsync();
+                    break;
+                case IDisposable disposable:
+                    disposable.Dispose();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            errors ??= new List<Exception>();
+            errors.Add(ex);
+            _logger?.LogWarning(ex, "[HttpSession:{SessionId}] Failed to dispose defensive policies", SessionId);
+        }
+
+        // Dispose authentication provider (owns underlying authenticators).
+        try
+        {
+            if (Auth is IDisposable authDisposable)
+                authDisposable.Dispose();
+        }
+        catch (Exception ex)
+        {
+            errors ??= new List<Exception>();
+            errors.Add(ex);
+            _logger?.LogWarning(ex, "[HttpSession:{SessionId}] Failed to dispose authentication provider", SessionId);
+        }
+
+        // Best-effort disposal: log errors but do not throw during DisposeAsync.
+        // (DisposeAsync is often called during shutdown/cleanup paths.)
+        if (errors is { Count: > 0 })
+        {
+            _logger?.LogDebug("[HttpSession:{SessionId}] Dispose completed with {Count} errors", SessionId, errors.Count);
         }
     }
 }

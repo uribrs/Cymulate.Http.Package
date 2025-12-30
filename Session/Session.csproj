@@ -18,8 +18,8 @@
 	</PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Cymulate.Http.Package.Authentication" Version="1.0.3" />
-    <PackageReference Include="Cymulate.Http.Package.DefensiveToolkit" Version="1.0.5" />
+    <ProjectReference Include="..\Authentication\Authentication.csproj" />
+    <ProjectReference Include="..\DefensiveToolkit\DefensiveToolkit.csproj" />
   </ItemGroup>
 
 
